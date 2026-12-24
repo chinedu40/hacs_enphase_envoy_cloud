@@ -4,11 +4,11 @@ from datetime import datetime, timedelta, timezone, date
 from homeassistant.components.sensor import SensorEntity, SensorDeviceClass, SensorStateClass
 from homeassistant.helpers.update_coordinator import CoordinatorEntity
 from homeassistant.helpers.entity import EntityCategory
-from homeassistant.const import UnitOfEnergy
+from homeassistant.const import PERCENTAGE, UnitOfEnergy, UnitOfPower
 from homeassistant.util import dt as dt_util
 from .const import DOMAIN
 from .device import battery_device_info
-from .editor import normalize_schedules, get_coordinator
+from .editor import normalize_schedules, get_coordinator, get_local_coordinator
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -16,6 +16,7 @@ _LOGGER = logging.getLogger(__name__)
 async def async_setup_entry(hass, entry, async_add_entities):
     """Set up Enphase sensors from a config entry."""
     coordinator = get_coordinator(hass, entry.entry_id)
+    local_coordinator = get_local_coordinator(hass, entry.entry_id)
     sensors: list[SensorEntity] = [
         EnphaseBatteryModesSensor(coordinator),
         EnphaseSchedulesSummarySensor(coordinator),
@@ -24,6 +25,11 @@ async def async_setup_entry(hass, entry, async_add_entities):
         EnphaseMonthConsumptionSensor(coordinator),
         EnphaseYearConsumptionSensor(coordinator),
         EnphaseLifetimeConsumptionSensor(coordinator),
+        EnphaseBatterySocSensor(local_coordinator),
+        EnphaseBatteryStoredEnergySensor(local_coordinator),
+        EnphaseBatteryReserveSensor(local_coordinator),
+        EnphaseBatteryPowerSensor(local_coordinator),
+        EnphaseHouseLoadSensor(local_coordinator),
     ]
 
     # Add per-mode schedule sensors
@@ -523,6 +529,145 @@ class EnphaseYearConsumptionSensor(CoordinatorEntity, SensorEntity):
     @property
     def device_info(self):
         return battery_device_info(self.coordinator.entry.entry_id)
+
+
+def _local_meters(coordinator) -> dict:
+    """Return the meters block from the IQ Gateway local status payload."""
+    data = coordinator.data or {}
+    meters = data.get("meters", {}) if isinstance(data, dict) else {}
+    return meters if isinstance(meters, dict) else {}
+
+
+def _whole_number(value) -> int | float | None:
+    """Return an int for whole values, else the float value."""
+    if not isinstance(value, (int, float)):
+        return None
+    if float(value).is_integer():
+        return int(value)
+    return float(value)
+
+
+class EnphaseLocalSensor(CoordinatorEntity, SensorEntity):
+    """Base for sensors fed by the IQ Gateway local API."""
+
+    _key = ""
+
+    def __init__(self, coordinator):
+        super().__init__(coordinator)
+        self._attr_unique_id = f"{coordinator.entry.entry_id}_{self._key}"
+
+    @property
+    def _meters(self) -> dict:
+        return _local_meters(self.coordinator)
+
+    def _raw_value(self):
+        """Return the sensor value before unit conversion."""
+        return None
+
+    def _convert(self, value):
+        """Convert the raw value for this sensor."""
+        return value
+
+    @property
+    def native_value(self):
+        return self._convert(self._raw_value())
+
+    @property
+    def available(self) -> bool:
+        return super().available and self._convert(self._raw_value()) is not None
+
+    @property
+    def device_info(self):
+        return battery_device_info(self.coordinator.entry.entry_id)
+
+
+class EnphaseBatterySocSensor(EnphaseLocalSensor):
+    """Battery state of charge from the IQ Gateway local API."""
+
+    _key = "battery_soc"
+    _attr_name = "Enphase Battery SoC"
+    _attr_device_class = SensorDeviceClass.BATTERY
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    def _raw_value(self):
+        return self._meters.get("soc")
+
+    def _convert(self, value) -> int | float | None:
+        return _whole_number(value)
+
+
+class EnphaseBatteryStoredEnergySensor(EnphaseLocalSensor):
+    """Stored battery energy from the IQ Gateway local API."""
+
+    _key = "battery_stored_energy"
+    _attr_name = "Enphase Battery Stored Energy"
+    _attr_icon = "mdi:battery-high"
+    _attr_device_class = SensorDeviceClass.ENERGY_STORAGE
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfEnergy.WATT_HOUR
+
+    def _raw_value(self):
+        return self._meters.get("enc_agg_energy")
+
+    def _convert(self, value) -> int | float | None:
+        return _whole_number(value)
+
+
+class EnphaseBatteryReserveSensor(EnphaseLocalSensor):
+    """Battery reserve level from the IQ Gateway local API."""
+
+    _key = "battery_reserve_level"
+    _attr_name = "Enphase Battery Reserve Level"
+    _attr_icon = "mdi:battery-alert"
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = PERCENTAGE
+
+    def _raw_value(self):
+        return self._meters.get("backup_soc")
+
+    def _convert(self, value) -> int | float | None:
+        return _whole_number(value)
+
+
+class EnphaseBatteryPowerSensor(EnphaseLocalSensor):
+    """Battery power in W, positive on discharge, from the IQ Gateway local API."""
+
+    _key = "battery_power"
+    _attr_name = "Enphase Battery Power"
+    _attr_icon = "mdi:battery-charging"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+
+    def _raw_value(self):
+        storage = self._meters.get("storage")
+        return storage.get("agg_p_mw") if isinstance(storage, dict) else None
+
+    def _convert(self, value) -> float | None:
+        if not isinstance(value, (int, float)):
+            return None
+        return round(value / 1000, 1)
+
+
+class EnphaseHouseLoadSensor(EnphaseLocalSensor):
+    """House load power in W from the IQ Gateway local API."""
+
+    _key = "house_load_power"
+    _attr_name = "Enphase Battery House Load Power"
+    _attr_icon = "mdi:home-lightning-bolt"
+    _attr_device_class = SensorDeviceClass.POWER
+    _attr_state_class = SensorStateClass.MEASUREMENT
+    _attr_native_unit_of_measurement = UnitOfPower.WATT
+
+    def _raw_value(self):
+        load = self._meters.get("load")
+        return load.get("agg_p_mw") if isinstance(load, dict) else None
+
+    def _convert(self, value) -> float | None:
+        if not isinstance(value, (int, float)):
+            return None
+        return round(value / 1000)
 
 
 class EnphaseLifetimeConsumptionSensor(CoordinatorEntity, SensorEntity):
