@@ -18,8 +18,9 @@ from homeassistant.helpers import config_validation as cv, device_registry as dr
 from homeassistant.helpers.event import async_call_later
 
 from .const import DEFAULT_POLL_INTERVAL, DOMAIN
-from .coordinator import EnphaseCoordinator
+from .coordinator import EnphaseCoordinator, EnvoyLocalCoordinator
 from .editor import default_editor_state, default_new_editor_state
+from .enphase_client import remove_entry_cache, remove_legacy_cache
 
 _LOGGER = logging.getLogger(__name__)
 
@@ -113,23 +114,40 @@ async def async_setup_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     _LOGGER.info("Setting up Enphase Envoy Cloud Control integration.")
 
     coordinator = EnphaseCoordinator(hass, entry)
+    local_coordinator = EnvoyLocalCoordinator(hass, entry, coordinator.client)
+    coordinator.local_coordinator = local_coordinator
     domain_data = hass.data.setdefault(DOMAIN, {})
-    domain_data[entry.entry_id] = {
-        "coordinator": coordinator,
-        "editor": default_editor_state(),
-        "new_editor": default_new_editor_state(),
-    }
+    try:
+        await coordinator.async_initialize_auth()
+        await coordinator.async_config_entry_first_refresh()
+        await hass.async_add_executor_job(remove_legacy_cache)
 
-    if not domain_data.get(SERVICES_REGISTERED):
-        _register_services(hass)
-        domain_data[SERVICES_REGISTERED] = True
+        domain_data[entry.entry_id] = {
+            "coordinator": coordinator,
+            "local_coordinator": local_coordinator,
+            "editor": default_editor_state(),
+            "new_editor": default_new_editor_state(),
+        }
+        if not domain_data.get(SERVICES_REGISTERED):
+            _register_services(hass)
+            domain_data[SERVICES_REGISTERED] = True
 
-    entry.async_on_unload(entry.add_update_listener(_async_handle_options_update))
-
-    await coordinator.async_initialize_auth()
-    await coordinator.async_config_entry_first_refresh()
-
-    await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_create_background_task(
+            hass,
+            local_coordinator.async_refresh(),
+            "enphase_local_gateway_refresh",
+        )
+        await hass.config_entries.async_forward_entry_setups(entry, PLATFORMS)
+        entry.async_on_unload(entry.add_update_listener(_async_handle_options_update))
+    except BaseException:
+        coordinator.client.closed = True
+        domain_data.pop(entry.entry_id, None)
+        _remove_services_if_unused(hass, domain_data)
+        try:
+            await local_coordinator.async_shutdown()
+        except BaseException:
+            pass
+        raise
     _LOGGER.debug("[Enphase] Forwarded platforms: %s", PLATFORMS)
 
     return True
@@ -142,23 +160,45 @@ async def async_unload_entry(hass: HomeAssistant, entry: ConfigEntry) -> bool:
     unload_ok = await hass.config_entries.async_unload_platforms(entry, PLATFORMS)
     if unload_ok:
         domain_data = hass.data.get(DOMAIN, {})
+        entry_data = domain_data.get(entry.entry_id, {})
+        local_coordinator = entry_data.get("local_coordinator")
+        if local_coordinator is not None:
+            await local_coordinator.async_shutdown()
+        coordinator = entry_data.get("coordinator")
+        if coordinator is not None:
+            coordinator.client.closed = True
         domain_data.pop(entry.entry_id, None)
         _LOGGER.debug("[Enphase] Integration data cleared from memory.")
 
         # Remove services when the final entry is unloaded
-        if not _coordinators(domain_data):
-            for service in (
-                SERVICE_FORCE_REFRESH,
-                SERVICE_ADD_SCHEDULE,
-                SERVICE_UPDATE_SCHEDULE,
-                SERVICE_DELETE_SCHEDULE,
-                SERVICE_VALIDATE_SCHEDULE,
-            ):
-                if hass.services.has_service(DOMAIN, service):
-                    hass.services.async_remove(DOMAIN, service)
-            domain_data.pop(SERVICES_REGISTERED, None)
+        _remove_services_if_unused(hass, domain_data)
 
     return unload_ok
+
+
+def _remove_services_if_unused(hass: HomeAssistant, domain_data: dict[str, Any]) -> None:
+    if _coordinators(domain_data):
+        return
+    for service in (
+        SERVICE_FORCE_REFRESH,
+        SERVICE_ADD_SCHEDULE,
+        SERVICE_UPDATE_SCHEDULE,
+        SERVICE_DELETE_SCHEDULE,
+        SERVICE_VALIDATE_SCHEDULE,
+    ):
+        if hass.services.has_service(DOMAIN, service):
+            hass.services.async_remove(DOMAIN, service)
+    domain_data.pop(SERVICES_REGISTERED, None)
+
+
+async def async_remove_entry(hass: HomeAssistant, entry: ConfigEntry) -> None:
+    """Delete cached credentials for a removed config entry."""
+    entry_data = hass.data.get(DOMAIN, {}).get(entry.entry_id)
+    if isinstance(entry_data, dict):
+        coordinator = entry_data.get("coordinator")
+        if coordinator is not None:
+            coordinator.client.closed = True
+    await hass.async_add_executor_job(remove_entry_cache, entry.entry_id)
 
 
 async def _async_handle_options_update(hass: HomeAssistant, entry: ConfigEntry) -> None:
@@ -182,8 +222,15 @@ async def _async_handle_options_update(hass: HomeAssistant, entry: ConfigEntry) 
     coordinator.update_interval = timedelta(seconds=poll_interval)
     _LOGGER.info("[Enphase] Polling interval updated to %ss via options.", poll_interval)
 
-    # Trigger a refresh so the new interval is respected immediately.
-    await coordinator.async_request_refresh()
+    local_coordinator = entry_data.get("local_coordinator")
+    if local_coordinator is not None:
+        local_coordinator.set_base_interval(poll_interval)
+        await asyncio.gather(
+            coordinator.async_request_refresh(),
+            local_coordinator.async_request_refresh(),
+        )
+    else:
+        await coordinator.async_request_refresh()
 
 
 def _coordinators(domain_data: dict[str, Any]) -> dict[str, EnphaseCoordinator]:

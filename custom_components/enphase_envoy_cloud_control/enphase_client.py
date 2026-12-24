@@ -5,33 +5,228 @@ import os
 import json
 import pickle
 import re
+import threading
+import time
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from typing import Any
 import requests
 
+from .const import validate_envoy_host, validate_envoy_serial
+
 _LOGGER = logging.getLogger(__name__)
-SESSION = requests.Session()
+_CACHE_LOCK = threading.Lock()
 
 CACHE_DIR = os.path.join(os.path.dirname(__file__), ".cache")
-CACHE_FILE = os.path.join(CACHE_DIR, "auth.json")
-COOKIE_FILE = os.path.join(CACHE_DIR, "cookies.pickle")
+
+
+def _atomic_write_text(path: str, text: str) -> None:
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "w", encoding="utf-8") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def _atomic_write_bytes(path: str, data: bytes) -> None:
+    tmp = f"{path}.tmp"
+    try:
+        with open(tmp, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        try:
+            os.remove(tmp)
+        except FileNotFoundError:
+            pass
+
+
+def entry_cache_paths(entry_id: str) -> tuple[str, str]:
+    """Return auth cache paths for a config entry."""
+    return (
+        os.path.join(CACHE_DIR, f"auth_{entry_id}.json"),
+        os.path.join(CACHE_DIR, f"cookies_{entry_id}.pickle"),
+    )
+
+
+def _with_tmp_paths(paths: tuple[str, ...]) -> tuple[str, ...]:
+    result: list[str] = []
+    for path in paths:
+        result.extend((path, f"{path}.tmp"))
+    return tuple(result)
+
+
+def _remove_cache_files(paths: tuple[str, ...]) -> None:
+    with _CACHE_LOCK:
+        for path in paths:
+            try:
+                os.remove(path)
+            except FileNotFoundError:
+                pass
+            except OSError as err:
+                _LOGGER.warning(
+                    "[Enphase] Failed to remove cache file %s: %s", path, err
+                )
+
+
+def remove_entry_cache(entry_id: str) -> None:
+    """Delete cached credentials for a config entry."""
+    _remove_cache_files(_with_tmp_paths(entry_cache_paths(entry_id)))
+
+
+def remove_legacy_cache() -> None:
+    """Delete auth cache files from versions that used one shared cache."""
+    base = (
+        os.path.join(CACHE_DIR, "auth.json"),
+        os.path.join(CACHE_DIR, "cookies.pickle"),
+    )
+    _remove_cache_files(_with_tmp_paths(base))
 
 
 class AuthError(Exception):
     """Authentication or token error."""
 
 
+class _SessionLock:
+    """Reentrant read/write lock so logins cannot mutate an active session."""
+
+    def __init__(self):
+        self._cond = threading.Condition()
+        self._readers = 0
+        self._writer: int | None = None
+        self._write_depth = 0
+
+    @contextmanager
+    def read(self):
+        ident = threading.get_ident()
+        if self._writer == ident:
+            yield
+            return
+        with self._cond:
+            while self._writer is not None:
+                self._cond.wait()
+            self._readers += 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._readers -= 1
+                if self._readers == 0:
+                    self._cond.notify_all()
+
+    @contextmanager
+    def write(self):
+        ident = threading.get_ident()
+        if self._writer == ident:
+            self._write_depth += 1
+            try:
+                yield
+            finally:
+                self._write_depth -= 1
+            return
+        with self._cond:
+            while self._writer is not None or self._readers:
+                self._cond.wait()
+            self._writer = ident
+            self._write_depth = 1
+        try:
+            yield
+        finally:
+            with self._cond:
+                self._write_depth -= 1
+                if self._write_depth == 0:
+                    self._writer = None
+                    self._cond.notify_all()
+
+
 class EnphaseClient:
     """Handles Enphase Cloud authentication and API calls."""
 
-    def __init__(self, email: str, password: str, user_id: str | None, battery_id: str | None):
+    def __init__(
+        self,
+        email: str,
+        password: str,
+        user_id: str | None,
+        battery_id: str | None,
+        entry_id: str | None = None,
+    ):
         self.email = email
         self.password = password
         self.user_id = user_id
         self.battery_id = battery_id
+        self.entry_id = entry_id
+        self.session = requests.Session()
+        self.local_session = requests.Session()
+        self._session_lock = _SessionLock()
+        if entry_id:
+            self._cache_file, self._cookie_file = entry_cache_paths(entry_id)
+        else:
+            self._cache_file = os.path.join(CACHE_DIR, "auth.json")
+            self._cookie_file = os.path.join(CACHE_DIR, "cookies.pickle")
         self.jwt_token: str | None = None
         self.xsrf_token: str | None = None
         self.jwt_exp: int | None = None
+        self._local_token: tuple[str | None, str | None] = (None, None)
+        self.envoy_location: tuple[str | None, str | None] = (None, None)
+        self._auth_generation = 0
+        self._local_login_cooldown: dict[str, float] = {}
+        self.closed = False
+
+    def _session_get(self, url, **kwargs):
+        with self._session_lock.read():
+            return self.session.get(url, **kwargs)
+
+    def _session_post(self, url, **kwargs):
+        with self._session_lock.read():
+            return self.session.post(url, **kwargs)
+
+    def _cookie_get(self, url, *, label, timeout=30):
+        """GET a cloud URL that only needs session cookies, retrying once on 401."""
+        with self._session_lock.read():
+            generation = self._auth_generation
+            r = self.session.get(url, timeout=timeout)
+        if r.status_code == 401:
+            _LOGGER.info(
+                "[Enphase] Session expired for %s — re-authenticating.", label
+            )
+            self._login(expected_generation=generation)
+            with self._session_lock.read():
+                r = self.session.get(url, timeout=timeout)
+        return r
+
+    def _auth_request(self, method, url, *, headers=None, **kwargs):
+        """Send a cloud request with a consistent auth snapshot."""
+        extra_headers = dict(headers or {})
+        generation = None
+        for attempt in (0, 1):
+            if attempt == 0:
+                self._ensure_tokens()
+            else:
+                self._ensure_tokens(
+                    force_refresh=True, failed_generation=generation
+                )
+            with self._session_lock.read():
+                generation = self._auth_generation
+                request_headers = dict(extra_headers)
+                request_headers.setdefault("content-type", "application/json")
+                request_headers["e-auth-token"] = self.jwt_token
+                request_headers["x-xsrf-token"] = self.xsrf_token
+                request_headers["username"] = str(self.user_id)
+                r = self.session.request(
+                    method, url, headers=request_headers, timeout=30, **kwargs
+                )
+            if r.status_code in (401, 403) and attempt == 0:
+                _LOGGER.warning(
+                    "[Enphase] %s on %s – refreshing tokens.", r.status_code, url
+                )
+                continue
+            return r
+        return r
 
     # -------------------------------------------------------------------------
     # CACHE
@@ -40,8 +235,8 @@ class EnphaseClient:
     def load_cache(self):
         """Load cached JWT/XSRF tokens if present."""
         try:
-            if os.path.exists(CACHE_FILE):
-                with open(CACHE_FILE, "r", encoding="utf-8") as f:
+            if os.path.exists(self._cache_file):
+                with open(self._cache_file, "r", encoding="utf-8") as f:
                     data = json.load(f)
                     self.jwt_token = data.get("jwt")
                     self.xsrf_token = data.get("xsrf")
@@ -50,33 +245,51 @@ class EnphaseClient:
                         self.user_id = data.get("user_id")
                     if not self.battery_id:
                         self.battery_id = data.get("battery_id")
+                    self.envoy_location = (
+                        data.get("envoy_host"),
+                        data.get("envoy_serial"),
+                    )
+                    self._local_token = (
+                        data.get("local_token"),
+                        data.get("local_token_serial"),
+                    )
                     _LOGGER.debug("[Enphase] Loaded cached tokens")
             # Restore the full cookiejar (preserving domain/path attributes) so the
             # host-scoped session cookie (enlighten_manager_token_production) is sent
             # to the battery API; a dict round-trip would drop those attributes.
-            if os.path.exists(COOKIE_FILE):
-                with open(COOKIE_FILE, "rb") as f:
-                    SESSION.cookies.update(pickle.load(f))
+            if os.path.exists(self._cookie_file):
+                with open(self._cookie_file, "rb") as f:
+                    cookies = pickle.load(f)
+                with self._session_lock.write():
+                    self.session.cookies.update(cookies)
                 _LOGGER.debug("[Enphase] Loaded cached cookies")
         except Exception as exc:
             _LOGGER.warning("[Enphase] Failed to load cache: %s", exc)
 
     def _save_cache(self):
-        """Persist JWT/XSRF tokens."""
+        """Persist JWT/XSRF and local gateway auth data."""
         try:
-            os.makedirs(CACHE_DIR, exist_ok=True)
-            data = {
-                "jwt": self.jwt_token,
-                "xsrf": self.xsrf_token,
-                "jwt_exp": self.jwt_exp,
-                "user_id": self.user_id,
-                "battery_id": self.battery_id,
-            }
-            with open(CACHE_FILE, "w", encoding="utf-8") as f:
-                json.dump(data, f)
-            # Persist the full cookiejar (not a dict) to keep domain/path attributes.
-            with open(COOKIE_FILE, "wb") as f:
-                pickle.dump(SESSION.cookies, f)
+            with self._session_lock.write():
+                with _CACHE_LOCK:
+                    if self.closed:
+                        return
+                    host, serial = self.envoy_location
+                    local_token, local_token_serial = self._local_token
+                    data = {
+                        "jwt": self.jwt_token,
+                        "xsrf": self.xsrf_token,
+                        "jwt_exp": self.jwt_exp,
+                        "user_id": self.user_id,
+                        "battery_id": self.battery_id,
+                        "envoy_host": host,
+                        "envoy_serial": serial,
+                        "local_token": local_token,
+                        "local_token_serial": local_token_serial,
+                    }
+                    cookies_data = pickle.dumps(self.session.cookies)
+                    os.makedirs(CACHE_DIR, exist_ok=True)
+                    _atomic_write_text(self._cache_file, json.dumps(data))
+                    _atomic_write_bytes(self._cookie_file, cookies_data)
             _LOGGER.debug("[Enphase] Cache saved.")
         except Exception as exc:
             _LOGGER.warning("[Enphase] Failed to save cache: %s", exc)
@@ -85,9 +298,9 @@ class EnphaseClient:
     # AUTH
     # -------------------------------------------------------------------------
 
-    def _csrf_login_token(self):
+    def _csrf_login_token(self, session):
         """Get authenticity_token for login."""
-        r = SESSION.get("https://enlighten.enphaseenergy.com/login", timeout=30)
+        r = session.get("https://enlighten.enphaseenergy.com/login", timeout=30)
         if not r.ok:
             raise AuthError("Failed to access login page.")
         match = re.search(
@@ -97,86 +310,122 @@ class EnphaseClient:
             raise AuthError("Could not find authenticity_token on login page.")
         return match.group(1)
 
-    def _login(self):
+    def _login(self, expected_generation: int | None = None):
         """Perform login to retrieve JWT."""
         if not self.email or not self.password:
             raise AuthError("Email and password are required for login.")
 
-        SESSION.cookies.clear()
-        authenticity = self._csrf_login_token()
-        payload = {
-            "utf8": "✓",
-            "authenticity_token": authenticity,
-            "user[email]": self.email,
-            "user[password]": self.password,
-        }
+        with self._session_lock.write():
+            if (
+                expected_generation is not None
+                and self._auth_generation != expected_generation
+            ):
+                _LOGGER.debug(
+                    "[Enphase] Authentication already refreshed by another request."
+                )
+                return
+            temp = requests.Session()
+            authenticity = self._csrf_login_token(session=temp)
+            payload = {
+                "utf8": "✓",
+                "authenticity_token": authenticity,
+                "user[email]": self.email,
+                "user[password]": self.password,
+            }
 
-        r = SESSION.post(
-            "https://enlighten.enphaseenergy.com/login/login",
-            data=payload,
-            timeout=30,
-        )
-        if not r.ok:
-            raise AuthError("Login failed.")
+            r = temp.post(
+                "https://enlighten.enphaseenergy.com/login/login",
+                data=payload,
+                timeout=30,
+            )
+            if not r.ok:
+                raise AuthError("Login failed.")
 
-        jwt_resp = SESSION.get(
-            "https://enlighten.enphaseenergy.com/app-api/jwt_token.json", timeout=30
-        )
-        jwt_json = jwt_resp.json()
-        jwt_token = jwt_json.get("token")
-        if not jwt_token:
-            raise AuthError("JWT not found in response.")
+            jwt_resp = temp.get(
+                "https://enlighten.enphaseenergy.com/app-api/jwt_token.json", timeout=30
+            )
+            jwt_json = jwt_resp.json()
+            jwt_token = jwt_json.get("token")
+            if not jwt_token:
+                raise AuthError("JWT not found in response.")
 
-        self.jwt_token = jwt_token
-        self.jwt_exp = self._jwt_exp(jwt_token)
-        _LOGGER.info("[Enphase] JWT retrieved successfully.")
+            self._discover_ids(session=temp)
+            xsrf = self._update_xsrf(session=temp, jwt=jwt_token)
 
-        self._discover_ids()
-        self._update_xsrf()
-        self._save_cache()
+            self.session.cookies.clear()
+            self.session.cookies.update(temp.cookies)
+            self.jwt_token = jwt_token
+            self.jwt_exp = self._jwt_exp(jwt_token)
+            self.xsrf_token = xsrf
+            self._auth_generation += 1
+            _LOGGER.info("[Enphase] JWT retrieved successfully.")
+            self._save_cache()
 
-    def _update_xsrf(self):
+    def _update_xsrf(self, session=None, jwt: str | None = None):
         """Fetch new XSRF token using JWT."""
-        if not self.battery_id or not self.user_id:
-            self._discover_ids()
-        if not self.battery_id or not self.user_id:
-            raise AuthError("Missing battery/user IDs for XSRF request.")
+        target_session = session if session is not None else self.session
+        token = jwt if jwt is not None else self.jwt_token
 
-        url = (
-            f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
-            f"battery/sites/{self.battery_id}/schedules/isValid"
-        )
-        headers = {
-            "content-type": "application/json",
-            "origin": "https://battery-profile-ui.enphaseenergy.com",
-            "referer": "https://battery-profile-ui.enphaseenergy.com/",
-            "e-auth-token": self.jwt_token,
-            "username": str(self.user_id),
-        }
-        payload = {"scheduleType": "dtg"}
-        r = SESSION.post(url, json=payload, headers=headers, timeout=30)
-        if "BP-XSRF-Token" in SESSION.cookies:
-            self.xsrf_token = SESSION.cookies["BP-XSRF-Token"]
-        if not self.xsrf_token and "BP-XSRF-Token" in r.headers.get("Set-Cookie", ""):
-            match = re.search(r"BP-XSRF-Token=([^;]+)", r.headers["Set-Cookie"])
-            if match:
-                self.xsrf_token = match.group(1)
-        if not self.xsrf_token:
-            raise AuthError("Failed to retrieve XSRF token.")
-        SESSION.cookies.set(
-            "BP-XSRF-Token",
-            self.xsrf_token,
-            domain="enlighten.enphaseenergy.com",
-            path="/",
-        )
+        def _fetch_xsrf():
+            if not self.battery_id or not self.user_id:
+                self._discover_ids(session=session)
+            if not self.battery_id or not self.user_id:
+                raise AuthError("Missing battery/user IDs for XSRF request.")
+
+            url = (
+                f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
+                f"battery/sites/{self.battery_id}/schedules/isValid"
+            )
+            headers = {
+                "content-type": "application/json",
+                "origin": "https://battery-profile-ui.enphaseenergy.com",
+                "referer": "https://battery-profile-ui.enphaseenergy.com/",
+                "e-auth-token": token,
+                "username": str(self.user_id),
+            }
+            payload = {"scheduleType": "dtg"}
+            r = (
+                session.post(url, json=payload, headers=headers, timeout=30)
+                if session is not None
+                else self._session_post(url, json=payload, headers=headers, timeout=30)
+            )
+            xsrf = target_session.cookies.get("BP-XSRF-Token")
+            if not xsrf and "BP-XSRF-Token" in r.headers.get("Set-Cookie", ""):
+                match = re.search(r"BP-XSRF-Token=([^;]+)", r.headers["Set-Cookie"])
+                if match:
+                    xsrf = match.group(1)
+            if not xsrf:
+                raise AuthError("Failed to retrieve XSRF token.")
+            target_session.cookies.set(
+                "BP-XSRF-Token",
+                xsrf,
+                domain="enlighten.enphaseenergy.com",
+                path="/",
+            )
+            return xsrf
+
+        if session is None:
+            with self._session_lock.write():
+                xsrf = _fetch_xsrf()
+                self.xsrf_token = xsrf
+        else:
+            xsrf = _fetch_xsrf()
         _LOGGER.debug("[Enphase] XSRF token updated.")
+        return xsrf
 
-    def _ensure_tokens(self, force_refresh=False):
+    def _ensure_tokens(self, force_refresh=False, failed_generation: int | None = None):
         """Ensure JWT/XSRF tokens are present and valid."""
-        needs_login = force_refresh or not self._jwt_valid()
-        if needs_login or not self._cookies_present():
+        with self._session_lock.read():
+            generation = self._auth_generation
+            if force_refresh:
+                needs_login = (
+                    failed_generation is None or failed_generation == generation
+                )
+            else:
+                needs_login = not self._jwt_valid() or not self._cookies_present()
+        if needs_login:
             _LOGGER.info("[Enphase] Refreshing authentication tokens.")
-            self._login()
+            self._login(expected_generation=generation)
         else:
             if not self.user_id or not self.battery_id:
                 self._discover_ids()
@@ -193,7 +442,8 @@ class EnphaseClient:
         return {"user_id": self.user_id, "battery_id": self.battery_id}
 
     def _cookies_present(self) -> bool:
-        return bool(SESSION.cookies)
+        with self._session_lock.read():
+            return bool(self.session.cookies)
 
     def _jwt_valid(self) -> bool:
         if not self.jwt_token:
@@ -234,13 +484,20 @@ class EnphaseClient:
         except Exception:
             return ""
 
-    def _discover_ids(self) -> None:
+    def _discover_ids(self, session=None) -> None:
         """Auto-discover numeric battery/site ID and user ID."""
-        final_url = SESSION.get(
-            "https://enlighten.enphaseenergy.com/",
-            timeout=30,
-            allow_redirects=True,
-        ).url
+        if session is not None:
+            final_url = session.get(
+                "https://enlighten.enphaseenergy.com/",
+                timeout=30,
+                allow_redirects=True,
+            ).url
+        else:
+            final_url = self._session_get(
+                "https://enlighten.enphaseenergy.com/",
+                timeout=30,
+                allow_redirects=True,
+            ).url
 
         match = re.search(r"/(web|pv/systems|systems)/([0-9]+)", final_url)
         site_id = match.group(2) if match else None
@@ -251,7 +508,10 @@ class EnphaseClient:
             "https://enlighten.enphaseenergy.com/app-api/"
             f"{site_id}/data.json?app=1&device_status=non_retired&is_mobile=0"
         )
-        app_data = SESSION.get(app_url, timeout=30).json()
+        if session is not None:
+            app_data = session.get(app_url, timeout=30).json()
+        else:
+            app_data = self._session_get(app_url, timeout=30).json()
         app_block = app_data.get("app", {})
         user_id = (
             app_block.get("userId")
@@ -279,27 +539,122 @@ class EnphaseClient:
 
     def battery_settings(self):
         """Fetch current battery configuration."""
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"batterySettings/{self.battery_id}?userId={self.user_id}&source=enho"
         )
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
-        }
-        r = SESSION.get(url, headers=headers, timeout=30)
-        if r.status_code == 403:
-            _LOGGER.warning("[Enphase] 403 Forbidden on battery_settings – refreshing XSRF.")
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.get(url, headers=headers, timeout=30)
+        r = self._auth_request("GET", url)
         r.raise_for_status()
         _LOGGER.debug("[Enphase] Battery settings fetched.")
         return r.json()
+
+    # -------------------------------------------------------------------------
+    # LOCAL IQ GATEWAY
+    # -------------------------------------------------------------------------
+
+    def set_envoy_location(self, host: str | None, serial: str | None) -> None:
+        """Remember the discovered IQ Gateway host and serial."""
+        location = (host, serial)
+        if location == self.envoy_location:
+            return
+        self.envoy_location = location
+        self._save_cache()
+
+    def _set_local_token(self, serial: str, token: str) -> None:
+        self._local_token = (token, serial)
+        self._save_cache()
+
+    def _clear_local_token(self) -> None:
+        self._local_token = (None, None)
+        self._save_cache()
+
+    def get_local_gateway_token(self, serial: str) -> str:
+        """Fetch a local IQ Gateway API token using the Enlighten session."""
+        if time.monotonic() < self._local_login_cooldown.get(serial, 0):
+            raise AuthError(
+                "Local gateway login cooldown is active; skipping cloud login."
+            )
+        url = f"https://enlighten.enphaseenergy.com/entrez-auth-token?serial_num={serial}"
+        with self._session_lock.read():
+            generation = self._auth_generation
+        auth_error: Exception | None = None
+        for attempt in (0, 1):
+            r = self._session_get(url, timeout=30)
+            if r.status_code in (401, 403):
+                auth_error = AuthError(
+                    f"Local gateway token request returned HTTP {r.status_code}."
+                )
+            else:
+                r.raise_for_status()
+                try:
+                    payload = r.json()
+                except ValueError:
+                    payload = None
+                token = payload.get("token") if isinstance(payload, dict) else None
+                if token:
+                    _LOGGER.debug(
+                        "[Enphase] Local gateway token fetched for %s.", serial
+                    )
+                    self._local_login_cooldown.pop(serial, None)
+                    return token
+                auth_error = AuthError(
+                    "Local gateway token response was invalid."
+                )
+            if attempt == 0:
+                _LOGGER.info(
+                    "[Enphase] Local gateway token request failed — re-authenticating."
+                )
+                self._local_login_cooldown[serial] = time.monotonic() + 900
+                self._login(expected_generation=generation)
+        raise auth_error or AuthError("Local gateway token request failed.")
+
+    def _local_get(self, url: str, token: str) -> requests.Response:
+        """GET a local IQ Gateway URL with a bearer token."""
+        return self.local_session.get(
+            url,
+            timeout=5,
+            verify=False,
+            allow_redirects=False,
+            headers={
+                "Authorization": f"Bearer {token}",
+                "Accept": "application/json",
+            },
+        )
+
+    def local_status(self, host: str, serial: str) -> dict[str, Any]:
+        """Fetch live readings from the IQ Gateway local API."""
+        host = validate_envoy_host(host)
+        serial = validate_envoy_serial(serial)
+        if not host:
+            raise ValueError("IQ Gateway host is empty.")
+        if not serial:
+            raise ValueError("IQ Gateway serial is empty.")
+
+        cached_token, cached_serial = self._local_token
+        token = cached_token if cached_serial == serial else None
+        fresh_token = False
+        if token is None:
+            token = self.get_local_gateway_token(serial)
+            self._set_local_token(serial, token)
+            fresh_token = True
+
+        url = f"https://{host}/ivp/livedata/status"
+        r = self._local_get(url, token)
+        if r.status_code in (401, 403) and not fresh_token:
+            _LOGGER.info("[Enphase] Local gateway token rejected — refreshing.")
+            token = self.get_local_gateway_token(serial)
+            self._set_local_token(serial, token)
+            r = self._local_get(url, token)
+        if r.status_code in (401, 403):
+            self._clear_local_token()
+            raise AuthError(
+                f"Local gateway rejected the gateway token (HTTP {r.status_code})."
+            )
+        r.raise_for_status()
+        payload = r.json()
+        if not isinstance(payload, dict):
+            raise ValueError("Local gateway status response was not an object.")
+        return payload
 
     # -------------------------------------------------------------------------
     # CONSUMPTION / ENERGY STATS
@@ -317,11 +672,7 @@ class EnphaseClient:
             raise AuthError("No site/battery ID available for today stats query.")
 
         url = f"https://enlighten.enphaseenergy.com/pv/systems/{site_id}/today"
-        r = SESSION.get(url, timeout=30)
-        if r.status_code == 401:
-            _LOGGER.info("[Enphase] Session expired for today stats — re-authenticating.")
-            self._login()
-            r = SESSION.get(url, timeout=30)
+        r = self._cookie_get(url, label="today stats")
         r.raise_for_status()
         _LOGGER.debug("[Enphase] Today stats fetched for site %s.", site_id)
         return r.json()
@@ -341,11 +692,7 @@ class EnphaseClient:
             f"https://enlighten.enphaseenergy.com/pv/systems/"
             f"{site_id}/daily_energy?start_date={start_date}"
         )
-        r = SESSION.get(url, timeout=30)
-        if r.status_code == 401:
-            _LOGGER.info("[Enphase] Session expired for daily energy — re-authenticating.")
-            self._login()
-            r = SESSION.get(url, timeout=30)
+        r = self._cookie_get(url, label="daily energy")
         r.raise_for_status()
         _LOGGER.debug("[Enphase] Daily energy fetched for site %s from %s.", site_id, start_date)
         return r.json()
@@ -362,11 +709,7 @@ class EnphaseClient:
             raise AuthError("No site/battery ID available for lifetime energy query.")
 
         url = f"https://enlighten.enphaseenergy.com/pv/systems/{site_id}/lifetime_energy"
-        r = SESSION.get(url, timeout=30)
-        if r.status_code == 401:
-            _LOGGER.info("[Enphase] Session expired for lifetime energy — re-authenticating.")
-            self._login()
-            r = SESSION.get(url, timeout=30)
+        r = self._cookie_get(url, label="lifetime energy")
         r.raise_for_status()
         _LOGGER.debug("[Enphase] Lifetime energy fetched for site %s.", site_id)
         return r.json()
@@ -389,12 +732,7 @@ class EnphaseClient:
         short_mode = mode.replace("Control", "")
         _LOGGER.info("[Enphase] Setting mode '%s' -> %s", short_mode, enable)
 
-        jwt, xsrf = self._ensure_tokens()
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
+        extra_headers = {
             "origin": "https://battery-profile-ui.enphaseenergy.com",
             "referer": "https://battery-profile-ui.enphaseenergy.com/",
         }
@@ -434,26 +772,15 @@ class EnphaseClient:
         _LOGGER.debug(
             "[Enphase] set_mode request: url=%s headers=%s payload=%s",
             url,
-            {k: v for k, v in headers.items() if k != "e-auth-token"},
+            extra_headers,
             payload,
         )
-        r = SESSION.put(url, json=payload, headers=headers, timeout=30)
+        r = self._auth_request("PUT", url, headers=extra_headers, json=payload)
         _LOGGER.debug(
             "[Enphase] set_mode response: status=%s body=%s",
             r.status_code,
             r.text,
         )
-        if r.status_code == 403:
-            _LOGGER.warning("[Enphase] 403 Forbidden on set_mode(%s) – refreshing XSRF and retrying", short_mode)
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.put(url, json=payload, headers=headers, timeout=30)
-            _LOGGER.debug(
-                "[Enphase] set_mode retry response: status=%s body=%s",
-                r.status_code,
-                r.text,
-            )
 
         if not r.ok:
             _LOGGER.error("[Enphase] set_mode(%s) failed: %s %s", short_mode, r.status_code, r.text)
@@ -468,26 +795,18 @@ class EnphaseClient:
 
     def get_schedules(self):
         """Return all schedules for this site/battery."""
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"battery/sites/{self.battery_id}/schedules"
         )
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
-            "origin": "https://battery-profile-ui.enphaseenergy.com",
-            "referer": "https://battery-profile-ui.enphaseenergy.com/",
-        }
-        r = SESSION.get(url, headers=headers, timeout=30)
-        if r.status_code == 403:
-            _LOGGER.warning("[Enphase] 403 on get_schedules – refreshing tokens.")
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.get(url, headers=headers, timeout=30)
+        r = self._auth_request(
+            "GET",
+            url,
+            headers={
+                "origin": "https://battery-profile-ui.enphaseenergy.com",
+                "referer": "https://battery-profile-ui.enphaseenergy.com/",
+            },
+        )
         r.raise_for_status()
         return r.json()
 
@@ -502,16 +821,11 @@ class EnphaseClient:
     ):
         """Add a new schedule entry (mirrors your REST command)."""
         schedule_type = str(schedule_type).upper()
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"battery/sites/{self.battery_id}/schedules"
         )
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
+        extra_headers = {
             "origin": "https://battery-profile-ui.enphaseenergy.com",
             "referer": "https://battery-profile-ui.enphaseenergy.com/",
         }
@@ -527,25 +841,15 @@ class EnphaseClient:
         _LOGGER.debug(
             "[Enphase] add_schedule request: url=%s headers=%s payload=%s",
             url,
-            {k: v for k, v in headers.items() if k != "e-auth-token"},
+            extra_headers,
             payload,
         )
-        r = SESSION.post(url, json=payload, headers=headers, timeout=30)
+        r = self._auth_request("POST", url, headers=extra_headers, json=payload)
         _LOGGER.debug(
             "[Enphase] add_schedule response: status=%s body=%s",
             r.status_code,
             r.text,
         )
-        if r.status_code == 403:
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.post(url, json=payload, headers=headers, timeout=30)
-            _LOGGER.debug(
-                "[Enphase] add_schedule retry response: status=%s body=%s",
-                r.status_code,
-                r.text,
-            )
         r.raise_for_status()
         _LOGGER.info("[Enphase] Schedule added successfully.")
         return r.json()
@@ -562,16 +866,11 @@ class EnphaseClient:
     ):
         """Update an existing schedule in-place via PUT (atomic, no delete+create)."""
         schedule_type = str(schedule_type).upper()
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"battery/sites/{self.battery_id}/schedules/{schedule_id}"
         )
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
+        extra_headers = {
             "origin": "https://battery-profile-ui.enphaseenergy.com",
             "referer": "https://battery-profile-ui.enphaseenergy.com/",
         }
@@ -587,43 +886,28 @@ class EnphaseClient:
         _LOGGER.debug(
             "[Enphase] update_schedule request: url=%s headers=%s payload=%s",
             url,
-            {k: v for k, v in headers.items() if k != "e-auth-token"},
+            extra_headers,
             payload,
         )
-        r = SESSION.put(url, json=payload, headers=headers, timeout=30)
+        r = self._auth_request("PUT", url, headers=extra_headers, json=payload)
         _LOGGER.debug(
             "[Enphase] update_schedule response: status=%s body=%s",
             r.status_code,
             r.text,
         )
-        if r.status_code == 403:
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.put(url, json=payload, headers=headers, timeout=30)
-            _LOGGER.debug(
-                "[Enphase] update_schedule retry response: status=%s body=%s",
-                r.status_code,
-                r.text,
-            )
         r.raise_for_status()
         _LOGGER.info("[Enphase] Schedule %s updated successfully.", schedule_id)
         return r.json()
 
     def delete_schedule(self, schedule_id):
         """Delete a schedule by ID (mirrors your REST command)."""
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"battery/sites/{self.battery_id}/schedules/{schedule_id}/delete"
         )
-        headers = {
+        extra_headers = {
             "accept": "application/json, text/plain, */*",
             "accept-language": "en-GB,en-US;q=0.9,en;q=0.8",
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
             "origin": "https://battery-profile-ui.enphaseenergy.com",
             "referer": "https://battery-profile-ui.enphaseenergy.com/",
             "user-agent": "curl/8.14.1",
@@ -632,24 +916,14 @@ class EnphaseClient:
         _LOGGER.debug(
             "[Enphase] delete_schedule request: url=%s headers=%s",
             url,
-            {k: v for k, v in headers.items() if k != "e-auth-token"},
+            extra_headers,
         )
-        r = SESSION.post(url, json={}, headers=headers, timeout=30)
+        r = self._auth_request("POST", url, headers=extra_headers, json={})
         _LOGGER.debug(
             "[Enphase] delete_schedule response: status=%s body=%s",
             r.status_code,
             r.text,
         )
-        if r.status_code == 403:
-            jwt, xsrf = self._ensure_tokens(force_refresh=True)
-            headers["e-auth-token"] = jwt
-            headers["x-xsrf-token"] = xsrf
-            r = SESSION.post(url, json={}, headers=headers, timeout=30)
-            _LOGGER.debug(
-                "[Enphase] delete_schedule retry response: status=%s body=%s",
-                r.status_code,
-                r.text,
-            )
         r.raise_for_status()
         _LOGGER.info("[Enphase] Schedule %s deleted successfully.", schedule_id)
         return True
@@ -657,7 +931,6 @@ class EnphaseClient:
     def validate_schedule(self, schedule_type="dtg", force_opted=False):
         """Validate schedule feasibility (isValid endpoint)."""
         schedule_type = str(schedule_type).upper()
-        jwt, xsrf = self._ensure_tokens()
         url = (
             f"https://enlighten.enphaseenergy.com/service/batteryConfig/api/v1/"
             f"battery/sites/{self.battery_id}/schedules/isValid"
@@ -665,21 +938,17 @@ class EnphaseClient:
         payload = {"scheduleType": schedule_type}
         if schedule_type == "CFG" and force_opted:
             payload["forceScheduleOpted"] = True
-        headers = {
-            "content-type": "application/json",
-            "e-auth-token": jwt,
-            "x-xsrf-token": xsrf,
-            "username": str(self.user_id),
+        extra_headers = {
             "origin": "https://battery-profile-ui.enphaseenergy.com",
             "referer": "https://battery-profile-ui.enphaseenergy.com/",
         }
         _LOGGER.debug(
             "[Enphase] validate_schedule request: url=%s headers=%s payload=%s",
             url,
-            {k: v for k, v in headers.items() if k != "e-auth-token"},
+            extra_headers,
             payload,
         )
-        r = SESSION.post(url, json=payload, headers=headers, timeout=30)
+        r = self._auth_request("POST", url, headers=extra_headers, json=payload)
         _LOGGER.debug(
             "[Enphase] validate_schedule response: status=%s body=%s",
             r.status_code,

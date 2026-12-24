@@ -76,6 +76,20 @@ This mirrors the Enlighten scheduling workflow, but uses standard Home Assistant
 - `sensor.enphase_dtg_schedule`
 - `sensor.enphase_rbd_schedule`
 
+### Local IQ Gateway sensors
+
+The integration also reads live readings from the IQ Gateway local API (`https://<gateway>/ivp/livedata/status`). The gateway IP and serial are discovered from your Enlighten data. You can override them in the integration options with `envoy_host` and `envoy_serial`. If you set `envoy_serial` alone, it must match the discovered gateway. Set both options to use a different gateway.
+
+- `sensor.enphase_battery_soc` — battery state of charge (%)
+- `sensor.enphase_battery_stored_energy` — stored battery energy (Wh)
+- `sensor.enphase_battery_reserve_level` — battery reserve level (%)
+- `sensor.enphase_battery_power` — battery power (W, positive on discharge, negative on charge)
+- `sensor.enphase_battery_house_load_power` — house load power (W)
+
+Home Assistant must be able to reach the IQ Gateway on the local network. If the local gateway is unreachable, these sensors stay unavailable while the cloud entities keep working.
+
+The IQ Gateway serves a self-signed certificate, so TLS certificate verification is disabled for these local requests. The gateway token is requested through your Enlighten session, so local polling also needs the cloud session for token refreshes.
+
 ### Battery controls
 - `switch.<...cfg enabled...>`
 - `switch.<...dtg enabled...>`

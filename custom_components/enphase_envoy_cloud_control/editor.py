@@ -7,7 +7,7 @@ from datetime import time
 from typing import Any
 
 from .const import DOMAIN
-from .coordinator import EnphaseCoordinator
+from .coordinator import EnphaseCoordinator, EnvoyLocalCoordinator
 
 DAY_ORDER: list[tuple[str, int]] = [
     ("mon", 1),
@@ -57,6 +57,11 @@ def get_entry_data(hass, entry_id: str) -> dict[str, Any]:
 def get_coordinator(hass, entry_id: str) -> EnphaseCoordinator:
     """Return coordinator from entry data."""
     return get_entry_data(hass, entry_id)["coordinator"]
+
+
+def get_local_coordinator(hass, entry_id: str) -> EnvoyLocalCoordinator:
+    """Return local IQ Gateway coordinator from entry data."""
+    return get_entry_data(hass, entry_id)["local_coordinator"]
 
 
 def editor_days_from_list(days: list[int]) -> dict[str, bool]:
