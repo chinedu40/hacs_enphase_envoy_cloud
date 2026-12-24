@@ -6,7 +6,12 @@ from homeassistant import config_entries
 from homeassistant.exceptions import HomeAssistantError
 from homeassistant.helpers import selector
 
-from .const import DEFAULT_POLL_INTERVAL, DOMAIN
+from .const import (
+    DEFAULT_POLL_INTERVAL,
+    DOMAIN,
+    validate_envoy_host,
+    validate_envoy_serial,
+)
 from .const import LOGGER as _LOGGER
 
 SERVICE_ADD_SCHEDULE = "add_schedule"
@@ -33,29 +38,53 @@ class EnphaseOptionsFlowHandler(config_entries.OptionsFlow):
         if source == "schedule_delete_button":
             return await self.async_step_schedule_delete(user_input)
 
+        errors: dict[str, str] = {}
         if user_input is not None:
-            return self.async_create_entry(title="", data=user_input)
+            try:
+                user_input["envoy_host"] = validate_envoy_host(
+                    user_input.get("envoy_host", "")
+                )
+            except ValueError:
+                errors["envoy_host"] = "invalid_host"
+            try:
+                user_input["envoy_serial"] = validate_envoy_serial(
+                    user_input.get("envoy_serial", "")
+                )
+            except ValueError:
+                errors["envoy_serial"] = "invalid_serial"
+            if not errors:
+                return self.async_create_entry(title="", data=user_input)
 
+        current = user_input if user_input is not None else self._config_entry.options
         options_schema = vol.Schema(
             {
                 vol.Optional(
                     "poll_interval",
-                    default=self._config_entry.options.get(
-                        "poll_interval", DEFAULT_POLL_INTERVAL
-                    ),
+                    default=current.get("poll_interval", DEFAULT_POLL_INTERVAL),
                 ): int,
                 vol.Optional(
                     "notifications_enabled",
-                    default=self._config_entry.options.get(
-                        "notifications_enabled", True
-                    ),
+                    default=current.get("notifications_enabled", True),
                 ): bool,
+                vol.Optional(
+                    "envoy_host",
+                    description={
+                        "suggested_value": current.get("envoy_host", "")
+                    },
+                ): str,
+                vol.Optional(
+                    "envoy_serial",
+                    description={
+                        "suggested_value": current.get("envoy_serial", "")
+                    },
+                ): str,
             }
         )
 
         return self.async_show_form(
             step_id="init",
             data_schema=options_schema,
+            errors=errors,
             description_placeholders={"interval": DEFAULT_POLL_INTERVAL},
         )
 
